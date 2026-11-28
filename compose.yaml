@@ -39,6 +39,25 @@ services:
     volumes: &reports
       - ./reports:/reports
     command: ["bandit", "-r", "app", "-f", "json", "-o", "/reports/bandit.json"]
+  tests:
+    profiles: [security]
+    build:
+      context: .
+      additional_contexts:
+        app_image: service:api
+      dockerfile_inline: |
+        FROM app_image
+        USER root
+        RUN pip install --no-cache-dir coverage httpx
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+    volumes:
+      - ./tests:/srv/tests:ro
+      - ./reports:/reports
+    command: ["sh", "-ec", "coverage run --rcfile=tests/coverage.ini -m unittest discover -s tests && coverage xml --rcfile=tests/coverage.ini -o /reports/coverage.xml"]
   sca:
     profiles: [security]
     build: *scanner
@@ -62,7 +81,7 @@ services:
     volumes:
       - .:/repo:ro
       - ./reports:/reports
-    command: ["git", "--redact", "--log-opts=--all", "--report-path=/reports/gitleaks.json", "/repo"]
+    command: ["git", "--redact", "--gitleaks-ignore-path=/repo/.gitleaksignore", "--log-opts=--all", "--report-path=/reports/gitleaks.json", "/repo"]
   sonarqube:
     profiles: [security]
     image: sonarqube:community
@@ -77,6 +96,7 @@ services:
     volumes:
       - ./app:/usr/src/app:ro
       - ./sonar-project.properties:/usr/src/sonar-project.properties:ro
+      - ./reports:/usr/src/reports:ro
   locust:
     profiles: [performance]
     image: locustio/locust:2.40.2
@@ -97,6 +117,6 @@ services:
     volumes:
       - ./reports:/zap/wrk:rw
       - ./security/zap.tsv:/zap/policy.tsv:ro
-    command: ["zap-baseline.py", "-t", "http://api:8000/", "-c", "/zap/policy.tsv", "-I", "-r", "zap.html"]
+    command: ["zap-baseline.py", "-t", "http://api:8000/", "-c", "/zap/policy.tsv", "-I", "-r", "zap.html", "-J", "zap.json"]
 volumes:
   pgdata:

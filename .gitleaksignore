@@ -1,0 +1,4 @@
+# Factory bootstrap login for the disposable localhost SonarQube server.
+88a1b99a99b132468c1341d0e9603fd4818aa053:.github/workflows/security.yml:curl-auth-user:31
+# Shell variable reference; Git contains no token value.
+88a1b99a99b132468c1341d0e9603fd4818aa053:.github/workflows/security.yml:curl-auth-user:40

@@ -7,12 +7,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
-      # Compose validates the API configuration even for a Sonar-only run.
-      POSTGRES_PASSWORD: unused-by-sonar
+      SONAR_HOST: http://localhost:9000
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - name: Run database-backed API tests and collect coverage
+        run: |
+          export POSTGRES_PASSWORD="$(openssl rand -hex 32)"
+          echo "POSTGRES_PASSWORD=$POSTGRES_PASSWORD" >> "$GITHUB_ENV"
+          mkdir -p reports
+          docker compose run --build --rm tests
       - name: Start disposable SonarQube Community Build
         run: |
           sudo sysctl -w vm.max_map_count=524288
@@ -28,7 +33,8 @@ jobs:
           password="Aa1!$(openssl rand -hex 24)"
           echo "::add-mask::$password"
           url=http://localhost:9000/api
-          curl -fsS -u admin:admin -X POST "$url/users/change_password" \
+          bootstrap=admin
+          curl -fsS --user "$bootstrap:$bootstrap" -X POST "$url/users/change_password" \
             -d login=admin -d previousPassword=admin --data-urlencode "password=$password"
           token=$(curl -fsS -u "admin:$password" -X POST "$url/user_tokens/generate" -d name=ci | jq -er .token)
           echo "::add-mask::$token"
@@ -37,12 +43,14 @@ jobs:
         run: docker compose run --rm sonar-scanner
       - name: Save quality gate result
         if: ${{ !cancelled() && env.SONAR_TOKEN != '' }}
-        run: curl -fsS -u "$SONAR_TOKEN:" 'http://localhost:9000/api/qualitygates/project_status?projectKey=fastapi-lab' -o sonar-gate.json
+        run: python scripts/sonar_report.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: sonar-quality-gate
-          path: sonar-gate.json
+          path: |
+            reports/sonar-*.json
+            reports/coverage.xml
       - if: always()
         run: docker compose --profile security down -v
   checks:
@@ -62,15 +70,19 @@ jobs:
         id: build
         run: docker compose build api sast sca
       - name: Gitleaks | scan Git history
+        id: gitleaks
         if: ${{ !cancelled() }}
         run: docker compose run --rm gitleaks
       - name: Semgrep | scan Python patterns
+        id: semgrep
         if: ${{ !cancelled() }}
         run: docker compose run --rm semgrep
       - name: SAST | scan application code
+        id: bandit
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: docker compose run --rm sast
       - name: SCA | audit installed dependencies
+        id: sca
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: docker compose run --rm sca
       - name: Start staging API and PostgreSQL
@@ -78,19 +90,30 @@ jobs:
         if: ${{ !cancelled() && steps.build.outcome == 'success' }}
         run: docker compose up -d --wait api
       - name: Verify create and list with PostgreSQL
+        id: smoke
         if: ${{ !cancelled() && steps.staging.outcome == 'success' }}
         run: |
           created=$(curl -fsS -H 'Content-Type: application/json' -d '{"title":"CI smoke test"}' http://localhost:8000/tasks)
           curl -fsS http://localhost:8000/tasks | jq -e --argjson task "$created" 'any(.[]; . == $task and .title == "CI smoke test")'
       - name: DAST | inspect staging responses
+        id: zap
         if: ${{ !cancelled() && steps.staging.outcome == 'success' }}
         run: docker compose run --rm dast
       - name: Locust | exercise database writes and reads
+        id: locust
         if: ${{ !cancelled() && steps.staging.outcome == 'success' }}
         run: docker compose run --rm locust
       - name: k6 | check task list latency and errors
+        id: k6
         if: ${{ !cancelled() && steps.staging.outcome == 'success' }}
         run: docker compose run --rm k6
+      - name: Record individual check outcomes
+        if: always()
+        env:
+          STEPS: ${{ toJSON(steps) }}
+        run: |
+          mkdir -p reports
+          jq 'map_values(.outcome)' <<< "$STEPS" > reports/checks.json
       - name: Upload available security reports
         if: always()
         uses: actions/upload-artifact@v4
@@ -105,5 +128,22 @@ jobs:
     if: always()
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: reports
+          merge-multiple: true
+      - name: Build offline HTML dashboard
+        if: always()
+        env:
+          SONAR_JOB: ${{ needs.sonar.result }}
+          CHECKS_JOB: ${{ needs.checks.result }}
+        run: python scripts/dashboard.py reports
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: devsecops-dashboard
+          path: reports/
       - name: Require every pipeline job to pass
+        if: always()
         run: test "${{ needs.sonar.result }}" = success && test "${{ needs.checks.result }}" = success

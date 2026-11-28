@@ -54,6 +54,8 @@ Gitleaks requires a Git checkout with commits. CI fetches the full history. Locu
 
 ### Run SonarQube locally
 
+From the project root, run `docker compose run --build --rm tests` before running the scanner. Four API tests exercise validation, security headers, and PostgreSQL reads and writes. The test container writes `reports/coverage.xml` for the scanner to import.
+
 Run `docker compose up -d sonarqube`. Open [SonarQube](http://localhost:9000) once startup finishes. On a fresh server, sign in with the initial admin/admin credentials and change the password. Under **My Account → Security**, create a user token for the lab administrator. The scanner uses that account's permission to create the lab project on first analysis. In PowerShell 7, enter the token at the masked prompt.
 
 ```powershell
@@ -75,6 +77,8 @@ Open **FastAPI security lab** in the dashboard to review issues and the gate. Th
 Push the project, including `.github/workflows/security.yml`, to a GitHub repository with Actions enabled. Open **Actions → API security checks**. One job starts SonarQube in Docker and waits for its quality gate. A second builds the API and scanners, checks secrets, source and dependencies, then starts a disposable PostgreSQL-backed API for a smoke test, ZAP, Locust and k6. Independent checks continue after a finding so you can review several results from one push. Runtime checks require a healthy staging API. Download **security-reports** and **sonar-quality-gate** from the run summary. CI removes its staging data after the run.
 
 To use this as a merge gate, make the **security** job a required status check in the target branch rules. A future deployment job can depend on it with `needs: security`. The lab ends at the security gate and uses a local, unauthenticated API for learning.
+
+For the combined report, download **devsecops-dashboard** from the Actions run, extract the entire ZIP, and open **index.html**. The dashboard includes job outcomes, SAST findings, the dependency inventory and advisories, ZAP alerts, redacted secret findings, and performance results. Its links open the original reports offline. Missing reports are labeled when a scanner cannot finish. Each artifact describes one run.
 
 The SCA check covers Python application dependencies. Container OS packages and license policy require separate checks. ZAP Baseline inspects ordinary responses and headers. A passing run gives no assurance about injection, authorization, or write paths that the crawler never exercises.
 
