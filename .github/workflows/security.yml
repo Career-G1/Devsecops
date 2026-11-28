@@ -1,0 +1,109 @@
+name: API security checks
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  sonar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # Compose validates the API configuration even for a Sonar-only run.
+      POSTGRES_PASSWORD: unused-by-sonar
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Start disposable SonarQube Community Build
+        run: |
+          sudo sysctl -w vm.max_map_count=524288
+          docker compose up -d sonarqube
+          for attempt in {1..90}; do
+            if curl -fsS http://localhost:9000/api/system/status | jq -e '.status == "UP"' >/dev/null; then exit 0; fi
+            sleep 3
+          done
+          docker compose logs --tail 60 sonarqube
+          exit 1
+      - name: Initialize the disposable server and issue a scan token
+        run: |
+          password="Aa1!$(openssl rand -hex 24)"
+          echo "::add-mask::$password"
+          url=http://localhost:9000/api
+          curl -fsS -u admin:admin -X POST "$url/users/change_password" \
+            -d login=admin -d previousPassword=admin --data-urlencode "password=$password"
+          token=$(curl -fsS -u "admin:$password" -X POST "$url/user_tokens/generate" -d name=ci | jq -er .token)
+          echo "::add-mask::$token"
+          echo "SONAR_TOKEN=$token" >> "$GITHUB_ENV"
+      - name: Analyze Python and wait for the SonarQube quality gate
+        run: docker compose run --rm sonar-scanner
+      - name: Save quality gate result
+        if: ${{ !cancelled() && env.SONAR_TOKEN != '' }}
+        run: curl -fsS -u "$SONAR_TOKEN:" 'http://localhost:9000/api/qualitygates/project_status?projectKey=fastapi-lab' -o sonar-gate.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: sonar-quality-gate
+          path: sonar-gate.json
+      - if: always()
+        run: docker compose --profile security down -v
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare disposable database password and reports directory
+        run: |
+          echo "POSTGRES_PASSWORD=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+          mkdir -p reports
+          chmod 777 reports
+      - name: Build API and security tools
+        id: build
+        run: docker compose build api sast sca
+      - name: Gitleaks | scan Git history
+        if: ${{ !cancelled() }}
+        run: docker compose run --rm gitleaks
+      - name: Semgrep | scan Python patterns
+        if: ${{ !cancelled() }}
+        run: docker compose run --rm semgrep
+      - name: SAST | scan application code
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: docker compose run --rm sast
+      - name: SCA | audit installed dependencies
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: docker compose run --rm sca
+      - name: Start staging API and PostgreSQL
+        id: staging
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: docker compose up -d --wait api
+      - name: Verify create and list with PostgreSQL
+        if: ${{ !cancelled() && steps.staging.outcome == 'success' }}
+        run: |
+          created=$(curl -fsS -H 'Content-Type: application/json' -d '{"title":"CI smoke test"}' http://localhost:8000/tasks)
+          curl -fsS http://localhost:8000/tasks | jq -e --argjson task "$created" 'any(.[]; . == $task and .title == "CI smoke test")'
+      - name: DAST | inspect staging responses
+        if: ${{ !cancelled() && steps.staging.outcome == 'success' }}
+        run: docker compose run --rm dast
+      - name: Locust | exercise database writes and reads
+        if: ${{ !cancelled() && steps.staging.outcome == 'success' }}
+        run: docker compose run --rm locust
+      - name: k6 | check task list latency and errors
+        if: ${{ !cancelled() && steps.staging.outcome == 'success' }}
+        run: docker compose run --rm k6
+      - name: Upload available security reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: security-reports
+          path: reports/
+      - name: Stop disposable staging environment
+        if: always()
+        run: docker compose down -v
+  security:
+    needs: [sonar, checks]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require every pipeline job to pass
+        run: test "${{ needs.sonar.result }}" = success && test "${{ needs.checks.result }}" = success
